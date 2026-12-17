@@ -89,6 +89,10 @@ active_games = {}
 used_words = {}
 
 
+def get_score_scope(ctx):
+    return ctx.guild.id if ctx.guild is not None else ctx.channel.id
+
+
 # ============================================================
 # TEXT NORMALIZATION & SHUFFLE
 # ============================================================
@@ -168,19 +172,50 @@ async def update_quiz_timer(message, shuffled_display, end_time):
 
 class GameSetupView(discord.ui.View):
     def __init__(self, ctx):
-        super().__init__(timeout=JOIN_TIME_LIMIT)
+        super().__init__(timeout=None)
         self.ctx = ctx
         self.mode = None
         self.players = {ctx.author.id: ctx.author.display_name}
+        self.message = None
+        self.join_deadline = asyncio.get_event_loop().time() + JOIN_TIME_LIMIT
+        self.selection_timer_task = None
+        self.join_timer_task = None
+        self.finished = asyncio.Event()
 
-    def setup_embed(self):
+    def start_selection_timer(self):
+        self.selection_timer_task = asyncio.create_task(
+            self.wait_for_mode_selection()
+        )
+
+    async def wait_for_mode_selection(self):
+        await asyncio.sleep(JOIN_TIME_LIMIT)
+        if self.mode is not None or self.message is None:
+            return
+
+        self.disable_all()
+        try:
+            await self.message.edit(
+                embed=discord.Embed(
+                    title="⏱️ HẾT THỜI GIAN CHỌN CHẾ ĐỘ",
+                    description="Ván chơi đã hủy vì chưa chọn chế độ.",
+                    color=discord.Color.red()
+                ),
+                view=self
+            )
+        except (discord.NotFound, discord.HTTPException):
+            pass
+        self.finished.set()
+        self.stop()
+
+    def setup_embed(self, remaining_seconds=None):
+        remaining_seconds = remaining_seconds if remaining_seconds is not None else JOIN_TIME_LIMIT
         if self.mode == "friends":
             player_lines = "\n".join(
                 f"• {name}" for name in self.players.values()
             )
             description = (
                 "👥 **Chế độ chơi với bạn bè**\n"
-                f"Bấm **Tham gia** trong **{JOIN_TIME_LIMIT} giây**.\n\n"
+                f"Bấm **Tham gia** trong **{remaining_seconds} giây**.\n\n"
                 f"**Người chơi ({len(self.players)}):**\n{player_lines}"
             )
             color = discord.Color.green()
@@ -197,6 +232,46 @@ class GameSetupView(discord.ui.View):
             description=description,
             color=color
         )
+
+    async def update_join_timer(self):
+        try:
+            while self.mode == "friends" and self.message is not None:
+                remaining_seconds = max(0, int(self.join_deadline - asyncio.get_event_loop().time() + 0.999))
+                if remaining_seconds <= 0:
+                    self.disable_all()
+                    await self.message.edit(
+                        embed=discord.Embed(
+                            title="⏱️ HẾT THỜI GIAN THAM GIA",
+                            description=(
+                                f"Phòng chờ đã đóng. Có **{len(self.players)} người chơi**."
+                            ),
+                            color=discord.Color.red()
+                        ),
+                        view=self
+                    )
+                    self.finished.set()
+                    self.stop()
+                    break
+
+                await self.message.edit(
+                    embed=self.setup_embed(remaining_seconds),
+                    view=self
+                )
+
+                await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            pass
+        except (discord.NotFound, discord.HTTPException):
+            self.finished.set()
+            self.stop()
+
+    def cancel_selection_timer(self):
+        if self.selection_timer_task is not None and not self.selection_timer_task.done():
+            self.selection_timer_task.cancel()
+
+    def cancel_join_timer(self):
+        if self.join_timer_task is not None and not self.join_timer_task.done():
+            self.join_timer_task.cancel()
 
     def disable_all(self):
         for item in self.children:
@@ -227,6 +302,8 @@ class GameSetupView(discord.ui.View):
             return
 
         self.mode = "solo"
+        self.cancel_selection_timer()
+        self.cancel_join_timer()
         self.disable_all()
         await interaction.response.edit_message(
             embed=discord.Embed(
@@ -236,6 +313,7 @@ class GameSetupView(discord.ui.View):
             ),
             view=self
         )
+        self.finished.set()
         self.stop()
 
     @discord.ui.button(label="Chơi với bạn bè", emoji="👥", style=discord.ButtonStyle.success)
@@ -248,13 +326,17 @@ class GameSetupView(discord.ui.View):
             return
 
         self.mode = "friends"
+        self.cancel_selection_timer()
         self.solo_button.disabled = True
         self.friends_button.disabled = True
         self.join_button.disabled = False
+        self.join_deadline = asyncio.get_event_loop().time() + JOIN_TIME_LIMIT
         await interaction.response.edit_message(
-            embed=self.setup_embed(),
+            embed=self.setup_embed(JOIN_TIME_LIMIT),
             view=self
         )
+        if self.join_timer_task is None or self.join_timer_task.done():
+            self.join_timer_task = asyncio.create_task(self.update_join_timer())
 
     @discord.ui.button(label="Tham gia", emoji="✅", style=discord.ButtonStyle.secondary, disabled=True)
     async def join_button(self, interaction, button):
@@ -267,25 +349,16 @@ class GameSetupView(discord.ui.View):
 
         if interaction.user.id not in self.players:
             self.players[interaction.user.id] = interaction.user.display_name
+            self.join_deadline = asyncio.get_event_loop().time() + JOIN_TIME_LIMIT
 
         await interaction.response.edit_message(
-            embed=self.setup_embed(),
+            embed=self.setup_embed(max(0, int(self.join_deadline - asyncio.get_event_loop().time() + 0.999))),
             view=self
         )
 
     async def on_timeout(self):
-        self.disable_all()
-        try:
-            await self.message.edit(
-                embed=discord.Embed(
-                    title="⏱️ HẾT THỜI GIAN THAM GIA",
-                    description="Phòng chờ đã đóng.",
-                    color=discord.Color.red()
-                ),
-                view=self
-            )
-        except (discord.NotFound, discord.HTTPException):
-            pass
+        self.cancel_selection_timer()
+        self.cancel_join_timer()
 
 
 # ============================================================
@@ -307,6 +380,7 @@ async def on_ready():
 @bot.command(name="start")
 async def start_game(ctx):
     channel_id = ctx.channel.id
+    score_scope = get_score_scope(ctx)
 
     if active_games.get(channel_id, False):
         await ctx.send("⚠️ Game đang chạy trong kênh này rồi! Gõ `wstop` để dừng.")
@@ -322,13 +396,14 @@ async def start_game(ctx):
         view=setup_view
     )
     setup_view.message = setup_message
-    await setup_view.wait()
+    setup_view.start_selection_timer()
+    await setup_view.finished.wait()
 
     if setup_view.mode is None:
         await ctx.send("⚠️ Chưa chọn chế độ chơi. Ván chơi đã hủy.")
         return
 
-    reset_scores()
+    reset_scores(score_scope)
     active_games[channel_id] = True
     used_words[channel_id] = set()
     total_words = len({normalize_text(word) for word in vocab})
@@ -398,8 +473,13 @@ async def start_game(ctx):
                 correct_ans = normalize_text(answer)
 
                 if user_ans == correct_ans:
-                    add_score(msg.author.id, msg.author.display_name, CORRECT_POINTS)
-                    new_score = get_score(msg.author.id)
+                    add_score(
+                        score_scope,
+                        msg.author.id,
+                        msg.author.display_name,
+                        CORRECT_POINTS
+                    )
+                    new_score = get_score(score_scope, msg.author.id)
 
                     embed_win = discord.Embed(
                         title=f"🎉 ĐÁP ÁN ĐÚNG: {answer}",
@@ -494,7 +574,7 @@ async def stop_game(ctx):
 
 @bot.command(name="diem")
 async def score_command(ctx):
-    score = get_score(ctx.author.id)
+    score = get_score(get_score_scope(ctx), ctx.author.id)
     embed = discord.Embed(
         title="🏆 ĐIỂM CỦA BẠN",
         color=discord.Color.green()
@@ -509,7 +589,7 @@ async def leaderboard_command(ctx):
 
 
 async def send_leaderboard(ctx):
-    leaderboard = get_leaderboard(10)
+    leaderboard = get_leaderboard(get_score_scope(ctx), 10)
 
     if not leaderboard:
         await ctx.send("📊 Chưa có ai có điểm.")
