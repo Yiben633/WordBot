@@ -617,6 +617,7 @@ async def start_game(ctx):
             )
         )
         is_correct = False
+        warned_user_ids = set()
 
         # Vòng lặp nhận câu trả lời liên tục trong 20s
         while asyncio.get_event_loop().time() < end_time:
@@ -632,13 +633,36 @@ async def start_game(ctx):
                     return (
                         msg.channel.id == channel_id
                         and not msg.author.bot
-                        and msg.author.id in player_ids
                     )
 
                 msg = await bot.wait_for("message", timeout=remaining_time, check=check)
 
+                if msg.author.id not in player_ids:
+                    if msg.author.id not in warned_user_ids:
+                        if setup_view.mode == "solo":
+                            warning = discord.Embed(
+                                title="⛔ VÁN NÀY ĐANG CHƠI MỘT MÌNH",
+                                description=(
+                                    f"{msg.author.mention}, **{ctx.author.display_name}** "
+                                    "đang chơi chế độ một mình. Bạn không thể trả lời ván này."
+                                ),
+                                color=discord.Color.red()
+                            )
+                        else:
+                            warning = discord.Embed(
+                                title="⛔ BẠN CHƯA THAM GIA VÁN",
+                                description=(
+                                    f"{msg.author.mention}, bạn không có trong danh sách người chơi "
+                                    "nên không thể trả lời ván này."
+                                ),
+                                color=discord.Color.red()
+                            )
+                        await ctx.send(embed=warning)
+                        warned_user_ids.add(msg.author.id)
+                    continue
+
                 # Nếu người chơi gõ wstop
-                if msg.content.strip().lower() in ["wstop", "Wstop"]:
+                if msg.content.strip().lower() == "wstop":
                     break
 
                 user_ans = normalize_text(msg.content)
