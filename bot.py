@@ -32,6 +32,7 @@ QUIZ_TIME_LIMIT = 20  # Thời gian đoán cho mỗi từ (giây)
 JOIN_TIME_LIMIT = 20  # Thời gian chờ người chơi tham gia (giây)
 CORRECT_POINTS = 10   # Điểm thưởng cho mỗi từ đúng
 NEXT_ROUND_DELAY = 5  # Thời gian chờ giữa các từ (giây)
+TIMER_UPDATE_INTERVAL = 5
 
 
 # ============================================================
@@ -165,7 +166,7 @@ async def update_quiz_timer(message, shuffled_display, end_time):
             if remaining_seconds <= 0:
                 break
 
-            await asyncio.sleep(1)
+            await asyncio.sleep(min(TIMER_UPDATE_INTERVAL, remaining_seconds))
     except asyncio.CancelledError:
         pass
 
@@ -258,7 +259,7 @@ class GameSetupView(discord.ui.View):
                     view=self
                 )
 
-                await asyncio.sleep(1)
+                await asyncio.sleep(min(TIMER_UPDATE_INTERVAL, remaining_seconds))
         except asyncio.CancelledError:
             pass
         except (discord.NotFound, discord.HTTPException):
