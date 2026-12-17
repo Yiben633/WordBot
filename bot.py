@@ -277,14 +277,14 @@ class RoundCountView(discord.ui.View):
 
         if interaction is not None:
             await interaction.response.edit_message(
-                content=f"Đã chọn **{count} từ**. Tiếp theo, chọn chế độ chơi.",
+                content=f"Đã chọn **{count} từ** cho ván chơi.",
                 embed=None,
                 view=self
             )
         elif self.message is not None:
             try:
                 await self.message.edit(
-                    content=f"Đã chọn **{count} từ**. Tiếp theo, chọn chế độ chơi.",
+                    content=f"Đã chọn **{count} từ** cho ván chơi.",
                     embed=None,
                     view=self
                 )
@@ -533,6 +533,19 @@ async def start_game(ctx):
         await ctx.send("❌ Không có từ hợp lệ trong file vocab.json.")
         return
 
+    setup_view = GameSetupView(ctx)
+    setup_message = await ctx.send(
+        embed=setup_view.setup_embed(),
+        view=setup_view
+    )
+    setup_view.message = setup_message
+    setup_view.start_selection_timer()
+    await setup_view.finished.wait()
+
+    if setup_view.mode is None:
+        await ctx.send("⚠️ Chưa chọn chế độ chơi. Ván chơi đã hủy.")
+        return
+
     round_count_view = RoundCountView(ctx, len(unique_vocab))
     available_presets = [
         str(count) for count in (10, 20, 30, 40, 50)
@@ -562,19 +575,6 @@ async def start_game(ctx):
         return
 
     round_limit = round_count_view.selected_rounds
-
-    setup_view = GameSetupView(ctx)
-    setup_message = await ctx.send(
-        embed=setup_view.setup_embed(),
-        view=setup_view
-    )
-    setup_view.message = setup_message
-    setup_view.start_selection_timer()
-    await setup_view.finished.wait()
-
-    if setup_view.mode is None:
-        await ctx.send("⚠️ Chưa chọn chế độ chơi. Ván chơi đã hủy.")
-        return
 
     reset_scores(score_scope)
     active_games[channel_id] = True
