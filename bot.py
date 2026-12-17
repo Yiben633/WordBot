@@ -33,6 +33,7 @@ JOIN_TIME_LIMIT = 20  # Thời gian chờ người chơi tham gia (giây)
 CORRECT_POINTS = 10   # Điểm thưởng cho mỗi từ đúng
 NEXT_ROUND_DELAY = 5  # Thời gian chờ giữa các từ (giây)
 TIMER_UPDATE_INTERVAL = 5
+ROUND_SELECTION_TIMEOUT = 120
 
 
 # ============================================================
@@ -92,6 +93,15 @@ used_words = {}
 
 def get_score_scope(ctx):
     return ctx.guild.id if ctx.guild is not None else ctx.channel.id
+
+
+def get_unique_vocab():
+    unique_words = {}
+    for word in vocab:
+        normalized = normalize_text(word)
+        if normalized:
+            unique_words.setdefault(normalized, word)
+    return list(unique_words.values())
 
 
 # ============================================================
@@ -169,6 +179,133 @@ async def update_quiz_timer(message, shuffled_display, end_time):
             await asyncio.sleep(min(TIMER_UPDATE_INTERVAL, remaining_seconds))
     except asyncio.CancelledError:
         pass
+
+
+class RoundCountModal(discord.ui.Modal):
+    def __init__(self, parent_view):
+        super().__init__(title="Chọn số từ trong ván")
+        self.parent_view = parent_view
+        self.round_count = discord.ui.TextInput(
+            label=f"Số từ (1–{parent_view.max_rounds})",
+            placeholder="Ví dụ: 25",
+            min_length=1,
+            max_length=6
+        )
+        self.add_item(self.round_count)
+
+    async def on_submit(self, interaction):
+        if self.parent_view.done.is_set():
+            await interaction.response.send_message(
+                "Lựa chọn này đã hết hạn. Hãy bắt đầu ván mới.",
+                ephemeral=True
+            )
+            return
+
+        try:
+            count = int(self.round_count.value.strip())
+        except ValueError:
+            await interaction.response.send_message(
+                "Vui lòng nhập một số nguyên.",
+                ephemeral=True
+            )
+            return
+
+        if not 1 <= count <= self.parent_view.max_rounds:
+            await interaction.response.send_message(
+                f"Nhập số từ 1 đến {self.parent_view.max_rounds}.",
+                ephemeral=True
+            )
+            return
+
+        await interaction.response.send_message(
+            f"Đã chọn **{count} từ**.",
+            ephemeral=True
+        )
+        await self.parent_view.complete_selection(count)
+
+
+class RoundCountView(discord.ui.View):
+    def __init__(self, ctx, max_rounds):
+        super().__init__(timeout=ROUND_SELECTION_TIMEOUT)
+        self.ctx = ctx
+        self.max_rounds = max_rounds
+        self.selected_rounds = None
+        self.message = None
+        self.done = asyncio.Event()
+
+        for count in (10, 20, 30, 40, 50):
+            if count <= max_rounds:
+                button = discord.ui.Button(
+                    label=str(count),
+                    style=discord.ButtonStyle.primary
+                )
+                button.callback = self.make_preset_callback(count)
+                self.add_item(button)
+
+        custom_button = discord.ui.Button(
+            label="Nhập số khác",
+            style=discord.ButtonStyle.secondary,
+            row=1
+        )
+        custom_button.callback = self.custom_button_callback
+        self.add_item(custom_button)
+
+    def make_preset_callback(self, count):
+        async def callback(interaction):
+            await self.complete_selection(count, interaction)
+        return callback
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.ctx.author.id:
+            await interaction.response.send_message(
+                "Chỉ người tạo ván mới được chọn số từ.",
+                ephemeral=True
+            )
+            return False
+        return True
+
+    async def custom_button_callback(self, interaction):
+        await interaction.response.send_modal(RoundCountModal(self))
+
+    async def complete_selection(self, count, interaction=None):
+        if self.done.is_set():
+            return
+
+        self.selected_rounds = count
+        for item in self.children:
+            item.disabled = True
+
+        if interaction is not None:
+            await interaction.response.edit_message(
+                content=f"Đã chọn **{count} từ**. Tiếp theo, chọn chế độ chơi.",
+                embed=None,
+                view=self
+            )
+        elif self.message is not None:
+            try:
+                await self.message.edit(
+                    content=f"Đã chọn **{count} từ**. Tiếp theo, chọn chế độ chơi.",
+                    embed=None,
+                    view=self
+                )
+            except (discord.NotFound, discord.HTTPException):
+                pass
+
+        self.done.set()
+        self.stop()
+
+    async def on_timeout(self):
+        self.done.set()
+        for item in self.children:
+            item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(
+                    content="Hết thời gian chọn số từ. Hãy bắt đầu ván mới.",
+                    view=self
+                )
+            except (discord.NotFound, discord.HTTPException):
+                pass
 
 
 class GameSetupView(discord.ui.View):
@@ -391,6 +528,41 @@ async def start_game(ctx):
         await ctx.send("❌ Chưa có từ vựng trong file vocab.json.")
         return
 
+    unique_vocab = get_unique_vocab()
+    if not unique_vocab:
+        await ctx.send("❌ Không có từ hợp lệ trong file vocab.json.")
+        return
+
+    round_count_view = RoundCountView(ctx, len(unique_vocab))
+    available_presets = [
+        str(count) for count in (10, 20, 30, 40, 50)
+        if count <= len(unique_vocab)
+    ]
+    preset_text = (
+        ", ".join(available_presets)
+        if available_presets
+        else "chọn số tùy chỉnh"
+    )
+    round_count_message = await ctx.send(
+        embed=discord.Embed(
+            title="🔢 CHỌN SỐ TỪ",
+            description=(
+                f"Bạn muốn đoán bao nhiêu từ trong ván này?\n"
+                f"Chọn {preset_text} hoặc nhập số từ 1 đến **{len(unique_vocab)}**."
+            ),
+            color=discord.Color.blurple()
+        ),
+        view=round_count_view
+    )
+    round_count_view.message = round_count_message
+    await round_count_view.done.wait()
+
+    if round_count_view.selected_rounds is None:
+        await ctx.send("⚠️ Chưa chọn số từ. Ván chơi đã hủy.")
+        return
+
+    round_limit = round_count_view.selected_rounds
+
     setup_view = GameSetupView(ctx)
     setup_message = await ctx.send(
         embed=setup_view.setup_embed(),
@@ -407,7 +579,6 @@ async def start_game(ctx):
     reset_scores(score_scope)
     active_games[channel_id] = True
     used_words[channel_id] = set()
-    total_words = len({normalize_text(word) for word in vocab})
     player_ids = set(setup_view.players)
     await ctx.send("🎮 **BẮT ĐẦU GAME ĐOÁN TỪ LIÊN TỤC!**\n👉 Gõ `wstop` bất kỳ lúc nào để dừng game.")
 
@@ -415,7 +586,7 @@ async def start_game(ctx):
     game_completed = False
     while active_games.get(channel_id, False):
         remaining_words = [
-            word for word in vocab
+            word for word in unique_vocab
             if normalize_text(word) not in used_words[channel_id]
         ]
 
@@ -535,9 +706,13 @@ async def start_game(ctx):
             embed_timeout.set_footer(text="Thời gian đã kết thúc • Hãy chuẩn bị cho từ tiếp theo")
             await ctx.send(embed=embed_timeout)
 
-        if len(used_words[channel_id]) >= total_words:
+        if len(used_words[channel_id]) >= round_limit:
             game_completed = True
-            await send_leaderboard(ctx)
+            await send_game_leaderboard(
+                ctx,
+                score_scope,
+                setup_view.players
+            )
             break
 
         # Cập nhật trực tiếp thời gian chờ trước câu tiếp theo
@@ -558,7 +733,7 @@ async def start_game(ctx):
     used_words.pop(channel_id, None)
 
     if game_completed:
-        await ctx.send("🏁 Đã sử dụng hết toàn bộ từ vựng! Game kết thúc.")
+        await ctx.send(f"🏁 Đã hoàn thành ván **{round_limit} từ**!")
     else:
         await ctx.send("🛑 Game đã dừng hoàn toàn.")
 
@@ -610,6 +785,33 @@ async def send_leaderboard(ctx):
 
     embed.description = "\n".join(lines)
     embed.set_footer(text="Top 10 người chơi")
+    await ctx.send(embed=embed)
+
+
+async def send_game_leaderboard(ctx, score_scope, players):
+    results = [
+        (name, get_score(score_scope, user_id))
+        for user_id, name in players.items()
+    ]
+    results.sort(key=lambda result: result[1], reverse=True)
+
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = [
+        f"{medals.get(index, f'**{index}.**')} **{name}** — ⭐ {score}"
+        for index, (name, score) in enumerate(results[:10], start=1)
+    ]
+    if len(results) > 10:
+        lines.append(f"… và {len(results) - 10} người chơi khác")
+
+    embed = discord.Embed(
+        title="🏆 KẾT QUẢ VÁN ĐẤU",
+        description="\n".join(lines),
+        color=discord.Color.gold()
+    )
+    completed_count = len(used_words.get(ctx.channel.id, ()))
+    embed.set_footer(
+        text=f"Đã hoàn thành {completed_count} từ"
+    )
     await ctx.send(embed=embed)
 
 
